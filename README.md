@@ -19,7 +19,14 @@ and logs Keychain activity so you can narrow down the culprit.
 ## Usage
 
 ```bash
-python -m keychain_watcher --service "Microsoft" --interval 2
+# Watch all Microsoft-related keychain entries, polling every 2 seconds
+uv run python -m keychain_watcher --service "Microsoft" --interval 2
+
+# Watch a specific service and log to a file
+uv run python -m keychain_watcher --service "Microsoft.Developer.IdentityService" --log-file watch.log
+
+# Verbose mode — print full entry details on every change
+uv run python -m keychain_watcher --service "Microsoft" --verbose
 ```
 
 ### Options
@@ -40,6 +47,38 @@ Press `Ctrl+C` to stop. A summary of observed changes is printed on exit.
 2. Periodically re-snapshots and diffs against the previous state
 3. Logs any additions, deletions, or modifications with timestamps and metadata
 4. On exit, prints a summary of all changes observed during the session
+
+### What to look for
+
+The tool specifically highlights two patterns that indicate delete-and-recreate:
+
+- **REMOVED then ADDED**: The same `(service, account)` pair disappears and reappears
+  between polls. If the polling interval is short enough, you'll see both events.
+- **Creation date changed**: If a `MODIFIED` event shows `cdat` changing, it means the
+  entry was deleted and recreated between polls (an in-place update doesn't change `cdat`).
+
+### Example output
+
+```
+Watching keychain entries (filter: 'Microsoft'), polling every 2.0s
+Press Ctrl+C to stop.
+
+Initial snapshot: 7 entries
+
+[2026-02-26 21:15:03] REMOVED  service='Microsoft.Developer.IdentityService'  account='MSALCache'
+[2026-02-26 21:15:05] ADDED    service='Microsoft.Developer.IdentityService'  account='MSALCache'  created=2026-02-26T21:15:04+00:00
+
+============================================================
+Session summary
+  Duration:    2.3 minutes
+  Total changes detected: 2
+    ADDED: 1
+    REMOVED: 1
+
+  ⚠️  Entries that were REMOVED then re-ADDED (possible delete+recreate):
+    service='Microsoft.Developer.IdentityService'  account='MSALCache'
+============================================================
+```
 
 ## License
 
