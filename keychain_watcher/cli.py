@@ -1,4 +1,9 @@
-"""CLI entry point — polls the Keychain and logs changes."""
+"""CLI entry point — realtime Keychain activity monitor.
+
+Streams securityd logs to show which processes are making Keychain calls
+and what operations they perform.  Optionally filters to a specific
+process name pattern.
+"""
 
 from __future__ import annotations
 
@@ -6,32 +11,45 @@ import argparse
 import logging
 import signal
 import sys
-import time
+from collections import Counter
 from datetime import datetime, timezone
 
-from keychain_watcher.diff import Change, diff_snapshots
-from keychain_watcher.keychain import snapshot
+from keychain_watcher.monitor import (
+    ClientConnection,
+    ClientDisconnect,
+    Event,
+    KeychainMonitor,
+    KeychainOperation,
+)
 
 logger = logging.getLogger("keychain-watcher")
+
+# Operations that indicate keychain item mutation (vs. read-only / setup)
+MUTATING_OPS = frozenset({
+    "generateKey", "encodeKey", "encrypt", "decrypt",
+    "changeAcl", "setAcl",
+})
+
+# Operations that are low-level setup noise
+SETUP_OPS = frozenset({
+    "queryServerVersion", "verifyPrivileged2", "setupWithBootstrap",
+    "decodeDb", "authenticateDb",
+})
 
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="keychain-watcher",
-        description="Monitor macOS Keychain entries for changes.",
+        description=(
+            "Monitor macOS Keychain activity in realtime by streaming securityd logs. "
+            "Shows which processes connect to the Keychain and what operations they perform."
+        ),
     )
     p.add_argument(
-        "-s",
-        "--service",
+        "-p",
+        "--process",
         default=None,
-        help="Only watch entries whose service name contains this string (case-insensitive).",
-    )
-    p.add_argument(
-        "-i",
-        "--interval",
-        type=float,
-        default=5,
-        help="Polling interval in seconds (default: 5).",
+        help="Only show events from processes whose path contains this string (case-insensitive).",
     )
     p.add_argument(
         "-l",
@@ -40,99 +58,140 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Also write logs to this file.",
     )
     p.add_argument(
-        "-k",
-        "--keychain",
-        default=None,
-        help="Path to a specific keychain file (default: user's default keychain).",
-    )
-    p.add_argument(
         "-v",
         "--verbose",
         action="store_true",
-        help="Show full entry details on every change.",
+        help="Show all operations including setup/handshake noise.",
+    )
+    p.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Only show mutating operations (generateKey, encrypt, changeAcl, etc.).",
     )
     return p
 
 
-def _setup_logging(log_file: str | None, verbose: bool) -> None:
-    level = logging.DEBUG if verbose else logging.INFO
+def _setup_logging(log_file: str | None) -> None:
     fmt = "%(message)s"
-
     handlers: list[logging.Handler] = [logging.StreamHandler(sys.stdout)]
     if log_file:
         handlers.append(logging.FileHandler(log_file))
+    logging.basicConfig(level=logging.INFO, format=fmt, handlers=handlers)
 
-    logging.basicConfig(level=level, format=fmt, handlers=handlers)
 
+class WatchSession:
+    """Tracks state across the monitoring session."""
 
-def _print_summary(all_changes: list[Change], start: datetime) -> None:
-    elapsed = datetime.now(timezone.utc) - start
-    minutes = elapsed.total_seconds() / 60
+    def __init__(
+        self,
+        process_filter: str | None = None,
+        verbose: bool = False,
+        quiet: bool = False,
+    ) -> None:
+        self.process_filter = process_filter.lower() if process_filter else None
+        self.verbose = verbose
+        self.quiet = quiet
 
-    logger.info("")
-    logger.info("=" * 60)
-    logger.info("Session summary")
-    logger.info(f"  Duration:    {minutes:.1f} minutes")
-    logger.info(f"  Total changes detected: {len(all_changes)}")
+        # PID → process path mapping (built from ClientConnection events)
+        self.process_map: dict[int, str] = {}
 
-    if all_changes:
-        from collections import Counter
-        by_type = Counter(c.change_type.value for c in all_changes)
-        for ct, n in sorted(by_type.items()):
-            logger.info(f"    {ct}: {n}")
+        # Counters for the summary
+        self.connections: list[ClientConnection] = []
+        self.operations: list[KeychainOperation] = []
+        self.op_counts: Counter[str] = Counter()
+        self.process_op_counts: Counter[str] = Counter()
 
-        # Highlight entries that were removed then re-added (delete+recreate)
-        removed_keys = {c.entry.key for c in all_changes if c.change_type.value == "REMOVED"}
-        added_keys = {c.entry.key for c in all_changes if c.change_type.value == "ADDED"}
-        recreated = removed_keys & added_keys
-        if recreated:
+        self.start_time = datetime.now(timezone.utc)
+
+    def _matches_filter(self, process_path: str) -> bool:
+        if self.process_filter is None:
+            return True
+        return self.process_filter in process_path.lower()
+
+    def _pid_matches_filter(self, pid: int) -> bool:
+        if self.process_filter is None:
+            return True
+        path = self.process_map.get(pid, "")
+        return self.process_filter in path.lower()
+
+    def handle_event(self, event: Event) -> None:
+        """Process a single event from the monitor."""
+        if isinstance(event, ClientConnection):
+            self.process_map[event.pid] = event.process_path
+            self.connections.append(event)
+
+            if self._matches_filter(event.process_path):
+                logger.info(event.describe())
+
+        elif isinstance(event, KeychainOperation):
+            self.operations.append(event)
+            proc_name = self.process_map.get(event.pid, "unknown")
+            short_name = proc_name.rsplit("/", 1)[-1]
+            self.op_counts[event.operation] += 1
+            self.process_op_counts[short_name] += 1
+
+            if not self._pid_matches_filter(event.pid):
+                return
+
+            # Filter based on verbosity
+            if self.quiet and event.operation not in MUTATING_OPS:
+                return
+            if not self.verbose and event.operation in SETUP_OPS:
+                return
+
+            logger.info(event.describe(self.process_map))
+
+        elif isinstance(event, ClientDisconnect):
+            if self._pid_matches_filter(event.pid):
+                if self.verbose:
+                    logger.info(event.describe(self.process_map))
+
+    def print_summary(self) -> None:
+        elapsed = datetime.now(timezone.utc) - self.start_time
+        minutes = elapsed.total_seconds() / 60
+
+        logger.info("")
+        logger.info("=" * 65)
+        logger.info("Session summary")
+        logger.info(f"  Duration:        {minutes:.1f} minutes")
+        logger.info(f"  Connections:     {len(self.connections)}")
+        logger.info(f"  Operations:      {len(self.operations)}")
+
+        if self.process_op_counts:
             logger.info("")
-            logger.info("  ⚠️  Entries that were REMOVED then re-ADDED (possible delete+recreate):")
-            for key in sorted(recreated):
-                svc, acct = key.split("||", 1)
-                logger.info(f"    service={svc!r}  account={acct!r}")
+            logger.info("  Operations by process:")
+            for proc, count in self.process_op_counts.most_common(15):
+                logger.info(f"    {proc:40s} {count:>5}")
 
-        # Highlight entries whose creation date changed (another smoking gun)
-        cdat_changes = [
-            c for c in all_changes
-            if c.change_type.value == "MODIFIED"
-            and c.previous is not None
-            and c.entry.created != c.previous.created
-        ]
-        if cdat_changes:
+        if self.op_counts:
             logger.info("")
-            logger.info("  ⚠️  Entries whose creation date changed (likely deleted and recreated):")
-            for c in cdat_changes:
-                logger.info(f"    service={c.entry.service!r}  account={c.entry.account!r}")
+            logger.info("  Operations by type:")
+            for op, count in self.op_counts.most_common(15):
+                marker = " ⚠️" if op in MUTATING_OPS else ""
+                logger.info(f"    {op:40s} {count:>5}{marker}")
 
-    logger.info("=" * 60)
+        logger.info("=" * 65)
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    _setup_logging(args.log_file, args.verbose)
+    _setup_logging(args.log_file)
 
-    svc_desc = f" (filter: {args.service!r})" if args.service else ""
-    logger.info(f"Watching keychain entries{svc_desc}, polling every {args.interval}s")
+    filt_desc = f" (filter: {args.process!r})" if args.process else ""
+    logger.info(f"Monitoring Keychain activity via securityd logs{filt_desc}")
+    logger.info("Requires debug-level log access (may need sudo).")
     logger.info("Press Ctrl+C to stop.\n")
 
-    # Take initial snapshot
-    try:
-        current = snapshot(keychain_path=args.keychain, service_filter=args.service)
-    except Exception as e:
-        logger.error(f"Failed to read keychain: {e}")
-        sys.exit(1)
+    session = WatchSession(
+        process_filter=args.process,
+        verbose=args.verbose,
+        quiet=args.quiet,
+    )
 
-    logger.info(f"Initial snapshot: {len(current)} entries")
-    if args.verbose:
-        for entry in current.values():
-            logger.debug(f"  {entry.summary()}")
-    logger.info("")
-
-    all_changes: list[Change] = []
-    start = datetime.now(timezone.utc)
+    monitor = KeychainMonitor(session.handle_event)
     running = True
 
     def _handle_signal(signum: int, frame: object) -> None:
@@ -142,28 +201,15 @@ def main(argv: list[str] | None = None) -> None:
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
+    monitor.start()
+
+    # Block until signal
+    import time
     while running:
-        time.sleep(args.interval)
-        if not running:
-            break
+        time.sleep(0.5)
 
-        try:
-            new = snapshot(keychain_path=args.keychain, service_filter=args.service)
-        except Exception as e:
-            logger.warning(f"Snapshot failed (will retry): {e}")
-            continue
-
-        changes = diff_snapshots(current, new)
-        if changes:
-            for change in changes:
-                logger.info(change.describe())
-                if args.verbose and change.entry:
-                    logger.debug(f"    → {change.entry.summary()}")
-            all_changes.extend(changes)
-
-        current = new
-
-    _print_summary(all_changes, start)
+    monitor.stop()
+    session.print_summary()
 
 
 if __name__ == "__main__":
