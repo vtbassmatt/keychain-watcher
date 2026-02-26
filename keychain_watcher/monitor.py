@@ -7,7 +7,6 @@ what operations they perform.
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
 import threading
@@ -64,6 +63,26 @@ class ClientDisconnect:
 
 
 Event = ClientConnection | KeychainOperation | ClientDisconnect
+
+
+# --- PID resolution ---
+
+
+def resolve_pid(pid: int) -> str | None:
+    """Look up the executable path for a running process by PID.
+
+    Returns the full path (e.g. ``/usr/sbin/securityd``) or *None* if
+    the process has already exited or the lookup fails.
+    """
+    try:
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "comm="],
+            capture_output=True, text=True, timeout=5,
+        )
+        path = result.stdout.strip()
+        return path if path else None
+    except Exception:
+        return None
 
 
 # --- Log line parsers ---

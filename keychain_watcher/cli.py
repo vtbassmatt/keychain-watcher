@@ -20,6 +20,7 @@ from keychain_watcher.monitor import (
     Event,
     KeychainMonitor,
     KeychainOperation,
+    resolve_pid,
 )
 
 logger = logging.getLogger("keychain-watcher")
@@ -93,8 +94,11 @@ class WatchSession:
         self.verbose = verbose
         self.quiet = quiet
 
-        # PID → process path mapping (built from ClientConnection events)
+        # PID → process path mapping (built from ClientConnection events
+        # and supplemented by ps lookups for PIDs seen without a prior connection)
         self.process_map: dict[int, str] = {}
+        # PIDs we already tried (and failed) to resolve, to avoid repeated lookups
+        self._unresolvable_pids: set[int] = set()
 
         # Counters for the summary
         self.connections: list[ClientConnection] = []
@@ -109,10 +113,25 @@ class WatchSession:
             return True
         return self.process_filter in process_path.lower()
 
+    def _ensure_resolved(self, pid: int) -> str:
+        """Return the process path for *pid*, using ps as a fallback.
+
+        Populates ``self.process_map`` so later lookups are instant.
+        """
+        if pid in self.process_map:
+            return self.process_map[pid]
+        if pid not in self._unresolvable_pids:
+            path = resolve_pid(pid)
+            if path:
+                self.process_map[pid] = path
+                return path
+            self._unresolvable_pids.add(pid)
+        return "unknown"
+
     def _pid_matches_filter(self, pid: int) -> bool:
         if self.process_filter is None:
             return True
-        path = self.process_map.get(pid, "")
+        path = self._ensure_resolved(pid)
         return self.process_filter in path.lower()
 
     def handle_event(self, event: Event) -> None:
@@ -125,6 +144,7 @@ class WatchSession:
                 logger.info(event.describe())
 
         elif isinstance(event, KeychainOperation):
+            self._ensure_resolved(event.pid)
             self.operations.append(event)
             proc_name = self.process_map.get(event.pid, "unknown")
             short_name = proc_name.rsplit("/", 1)[-1]
@@ -143,6 +163,7 @@ class WatchSession:
             logger.info(event.describe(self.process_map))
 
         elif isinstance(event, ClientDisconnect):
+            self._ensure_resolved(event.pid)
             if self._pid_matches_filter(event.pid):
                 if self.verbose:
                     logger.info(event.describe(self.process_map))

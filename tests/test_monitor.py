@@ -5,6 +5,7 @@ from keychain_watcher.monitor import (
     ClientDisconnect,
     KeychainOperation,
     parse_compact_line,
+    resolve_pid,
 )
 
 
@@ -137,3 +138,15 @@ class TestParseIrrelevantLines:
 
     def test_garbage_is_none(self):
         assert parse_compact_line("some random text") is None
+
+
+class TestResolvePid:
+    def test_resolves_launchd(self):
+        # PID 1 is always launchd on macOS
+        path = resolve_pid(1)
+        assert path is not None
+        assert "launchd" in path
+
+    def test_returns_none_for_invalid_pid(self):
+        # PID 0 or a very large PID should not resolve
+        assert resolve_pid(9999999) is None
