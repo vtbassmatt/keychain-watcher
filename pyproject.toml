@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "keychain-watcher"
+version = "0.1.0"
+description = "Monitor macOS Keychain entries for changes"
+requires-python = ">=3.9"
+license = "MIT"
+
+[project.scripts]
+keychain-watcher = "keychain_watcher.__main__:main"
